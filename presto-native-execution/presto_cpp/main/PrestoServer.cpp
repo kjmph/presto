@@ -92,6 +92,10 @@
 #include "velox/serializers/PrestoSerializer.h"
 #include "velox/serializers/UnsafeRowSerializer.h"
 
+#if defined(VELOX_ENABLE_UCX_EXCHANGE) && !defined(PRESTO_ENABLE_CUDF)
+#include "velox/experimental/ucx-exchange/UcxCpuRowDriverAdapter.h"
+#endif
+
 #ifdef PRESTO_ENABLE_CUDF
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/ToCudf.h"
@@ -299,6 +303,19 @@ void registerVeloxCudf() {
 #endif
 }
 
+void startVeloxCpuUcxExchange() {
+#if defined(VELOX_ENABLE_UCX_EXCHANGE) && !defined(PRESTO_ENABLE_CUDF)
+  if (!velox::ucx_exchange::cpuUcxExchangeEnabled()) {
+    return;
+  }
+
+  VELOX_CHECK(
+      velox::ucx_exchange::startCpuUcxExchange(),
+      "CPU UCX exchange is enabled, but its communicator did not start");
+  PRESTO_STARTUP_LOG(INFO) << "CPU UCX exchange is started.";
+#endif
+}
+
 void unregisterVeloxCudf() {
 #ifdef PRESTO_ENABLE_CUDF
   auto systemConfig = SystemConfig::instance();
@@ -426,6 +443,10 @@ void PrestoServer::run() {
   // We need to register cuDF before the connectors so that the cuDF connector
   // factories can be used.
   registerVeloxCudf();
+
+  // A worker must be listening for UCX connections before it becomes visible
+  // to the coordinator and other workers.
+  startVeloxCpuUcxExchange();
 
   // Register Presto connector factories and connectors
   registerConnectors();
