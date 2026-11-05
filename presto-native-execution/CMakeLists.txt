@@ -128,7 +128,7 @@ option(PRESTO_ENABLE_CUDF "Enable cuDF support" OFF)
 # Forwards user input to VELOX_ENABLE_UCX_EXCHANGE. Keep this enabled by
 # default on the UCX research branch so the standard CPU image build includes
 # the experimental CPU-row exchange path without requiring a workflow-specific
-# CMake override. cuDF builds force the Velox option on below as before.
+# CMake override.
 option(PRESTO_ENABLE_UCX_EXCHANGE "Build the experimental UCX exchange library." ON)
 
 # Forwards user input to VELOX_ENABLE_REMOTE_FUNCTIONS.
@@ -172,11 +172,7 @@ set(VELOX_ENABLE_CUDF ${PRESTO_ENABLE_CUDF} CACHE BOOL "Enable cuDF support")
 # Propagate UCX exchange into Velox. Force the derived value because the Docker
 # build reuses its CMake directory and may otherwise retain an older cached
 # VELOX_ENABLE_UCX_EXCHANGE value.
-if(PRESTO_ENABLE_CUDF)
-  set(VELOX_ENABLE_UCX_EXCHANGE ON CACHE BOOL "Build UCX exchange" FORCE)
-else()
-  set(VELOX_ENABLE_UCX_EXCHANGE ${PRESTO_ENABLE_UCX_EXCHANGE} CACHE BOOL "Build UCX exchange" FORCE)
-endif()
+set(VELOX_ENABLE_UCX_EXCHANGE ${PRESTO_ENABLE_UCX_EXCHANGE} CACHE BOOL "Build UCX exchange" FORCE)
 if(VELOX_ENABLE_UCX_EXCHANGE)
   add_compile_definitions(VELOX_ENABLE_UCX_EXCHANGE)
 endif()
@@ -298,12 +294,8 @@ set(VELOX_GTEST_INCUDE_DIR "velox/third_party/googletest/googletest/include")
 set(VELOX_MONO_LIBRARY ON CACHE BOOL "Build Velox mono library")
 add_subdirectory(velox)
 
-# Velox declares VELOX_ENABLE_UCX_EXCHANGE while resolving cuDF, so its value is
-# only known after add_subdirectory(velox) above. Presto code that touches the
-# UCX exchange must key on this definition rather than on PRESTO_ENABLE_CUDF:
-# cuDF builds fine without UCX, and then neither the ucxx targets nor the
-# ucx-exchange headers exist. Velox builds the UCX exchange only with cuDF, so
-# a VELOX_ENABLE_UCX_EXCHANGE=ON passed without cuDF must not enable it here.
+# PRESTO_ENABLE_UCX_EXCHANGE guards the cuDF communicator in PrestoServer.
+# CPU workers use the Velox CPU registration API instead.
 if(PRESTO_ENABLE_CUDF AND VELOX_ENABLE_UCX_EXCHANGE)
   add_compile_definitions(PRESTO_ENABLE_UCX_EXCHANGE)
 endif()
