@@ -61,6 +61,9 @@ import java.util.function.Predicate;
 import static com.facebook.airlift.concurrent.MoreFutures.whenAnyCompleteCancelOthers;
 import static com.facebook.presto.SystemSessionProperties.getMaxUnacknowledgedSplitsPerTask;
 import static com.facebook.presto.SystemSessionProperties.getResourceAwareSchedulingStrategy;
+import static com.facebook.presto.SystemSessionProperties.isExperimentalBoundedSplitPreferCache;
+import static com.facebook.presto.SystemSessionProperties.isExperimentalBoundedSplitReuseSlots;
+import static com.facebook.presto.SystemSessionProperties.isExperimentalDeterministicBoundedSplitsEnabled;
 import static com.facebook.presto.SystemSessionProperties.isScheduleSplitsBasedOnTaskLoad;
 import static com.facebook.presto.execution.scheduler.NodeSchedulerConfig.NetworkTopologyType;
 import static com.facebook.presto.execution.scheduler.NodeSchedulerConfig.ResourceAwareSchedulingStrategy;
@@ -103,6 +106,7 @@ public class NodeScheduler
     private final NodeSelectionHashStrategy nodeSelectionHashStrategy;
     private final int minVirtualNodeCount;
     private final int maxPreferredNodes;
+    private final BoundedWorkerSlots boundedWorkerSlots;
 
     @Inject
     public NodeScheduler(
@@ -171,6 +175,7 @@ public class NodeScheduler
         this.nodeSelectionHashStrategy = config.getNodeSelectionHashStrategy();
         this.minVirtualNodeCount = config.getMinVirtualNodeCount();
         this.maxPreferredNodes = config.getMaxPreferredNodes();
+        this.boundedWorkerSlots = new BoundedWorkerSlots(nodeManager, includeCoordinator);
     }
 
     @PreDestroy
@@ -212,6 +217,9 @@ public class NodeScheduler
 
         int maxUnacknowledgedSplitsPerTask = getMaxUnacknowledgedSplitsPerTask(requireNonNull(session, "session is null"));
         ResourceAwareSchedulingStrategy resourceAwareSchedulingStrategy = getResourceAwareSchedulingStrategy(session);
+        boolean deterministicBoundedSplits = isExperimentalDeterministicBoundedSplitsEnabled(session);
+        checkArgument(!deterministicBoundedSplits || (!useNetworkTopology && resourceAwareSchedulingStrategy != TTL),
+                "experimental_deterministic_bounded_splits requires the legacy non-TTL node scheduler");
         if (useNetworkTopology) {
             return new TopologyAwareNodeSelector(
                     nodeManager,
@@ -242,7 +250,10 @@ public class NodeScheduler
                 maxPendingSplitsWeightPerTask,
                 maxUnacknowledgedSplitsPerTask,
                 maxTasksPerStage,
-                maxPreferredNodes);
+                maxPreferredNodes,
+                deterministicBoundedSplits,
+                deterministicBoundedSplits && isExperimentalBoundedSplitPreferCache(session),
+                deterministicBoundedSplits && isExperimentalBoundedSplitReuseSlots(session) ? Optional.of(boundedWorkerSlots) : Optional.empty());
 
         if (resourceAwareSchedulingStrategy == TTL) {
             return new SimpleTtlNodeSelector(

@@ -18,6 +18,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 public interface ConnectorSplit
@@ -38,6 +39,16 @@ public interface ConnectorSplit
      * 3. Empty list indicates no preference.
      */
     List<HostAddress> getPreferredNodes(NodeProvider nodeProvider);
+
+    /**
+     * Stable, query-independent grouping key for bounded scan placement.
+     * Neither a preferred location nor a claim that data is cached.
+     */
+    @JsonIgnore
+    default Optional<String> getSplitPlacementKey()
+    {
+        return Optional.empty();
+    }
 
     /**
      * This method returns a raw object.

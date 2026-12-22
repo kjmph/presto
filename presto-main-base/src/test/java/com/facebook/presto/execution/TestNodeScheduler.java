@@ -18,6 +18,7 @@ import com.facebook.airlift.units.Duration;
 import com.facebook.presto.Session;
 import com.facebook.presto.client.NodeVersion;
 import com.facebook.presto.dispatcher.NoOpQueryManager;
+import com.facebook.presto.execution.scheduler.BoundedWorkerSlots;
 import com.facebook.presto.execution.scheduler.FixedBucketNodeMap;
 import com.facebook.presto.execution.scheduler.LegacyNetworkTopology;
 import com.facebook.presto.execution.scheduler.ModularHashingNodeProvider;
@@ -39,6 +40,8 @@ import com.facebook.presto.spi.ConnectorId;
 import com.facebook.presto.spi.ConnectorSplit;
 import com.facebook.presto.spi.HostAddress;
 import com.facebook.presto.spi.NodeProvider;
+import com.facebook.presto.spi.NodeState;
+import com.facebook.presto.spi.PrestoException;
 import com.facebook.presto.spi.QueryId;
 import com.facebook.presto.spi.SplitWeight;
 import com.facebook.presto.spi.plan.PlanNodeId;
@@ -84,13 +87,18 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 
 import static com.facebook.airlift.concurrent.Threads.daemonThreadsNamed;
+import static com.facebook.presto.SystemSessionProperties.EXPERIMENTAL_BOUNDED_SPLIT_PREFER_CACHE;
+import static com.facebook.presto.SystemSessionProperties.EXPERIMENTAL_BOUNDED_SPLIT_REUSE_SLOTS;
+import static com.facebook.presto.SystemSessionProperties.EXPERIMENTAL_DETERMINISTIC_BOUNDED_SPLITS;
 import static com.facebook.presto.SystemSessionProperties.MAX_UNACKNOWLEDGED_SPLITS_PER_TASK;
 import static com.facebook.presto.SystemSessionProperties.RESOURCE_AWARE_SCHEDULING_STRATEGY;
 import static com.facebook.presto.execution.scheduler.NetworkLocation.ROOT_LOCATION;
@@ -105,9 +113,11 @@ import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static java.util.stream.Collectors.toSet;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 @Test(singleThreaded = true)
@@ -669,6 +679,337 @@ public class TestNodeScheduler
         Set<InternalNode> internalNodes = splitPlacementResult.getAssignments().keySet();
         // Split doesn't support affinity schedule, fall back to random schedule
         assertEquals(internalNodes.size(), 2);
+    }
+
+    @Test
+    public void testDeterministicPlacementIsOptInAndRequiresPreparation()
+    {
+        assertFalse(nodeSelector.requiresFullSplitSet());
+        Session hintsOnly = TestingSession.testSessionBuilder()
+                .setSystemProperty(EXPERIMENTAL_BOUNDED_SPLIT_PREFER_CACHE, "true")
+                .setSystemProperty(EXPERIMENTAL_BOUNDED_SPLIT_REUSE_SLOTS, "true")
+                .build();
+        assertFalse(nodeScheduler.createNodeSelector(hintsOnly, CONNECTOR_ID).requiresFullSplitSet());
+        NodeSelector candidate = boundedSelector();
+        assertTrue(candidate.requiresFullSplitSet());
+        expectThrows(IllegalStateException.class, () -> candidate.computeAssignments(affinitySplits(15), ImmutableList.of()));
+    }
+
+    @Test
+    public void testDeterministicOwnersSurviveNewSelectorAndAdmissionBatches()
+    {
+        Set<Split> splits = affinitySplits(15);
+        NodeSelector first = boundedSelector();
+        first.prepareForSplits(splits);
+        Multimap<InternalNode, Split> firstAssignments = first.computeAssignments(splits, ImmutableList.of()).getAssignments();
+        assertEquals(firstAssignments.size(), 15);
+        assertTrue(firstAssignments.asMap().values().stream().allMatch(assigned -> assigned.size() <= 5));
+
+        NodeSelector second = boundedSelector();
+        second.prepareForSplits(affinitySplits(15));
+        Map<String, String> repeatedOwners = new HashMap<>();
+        // Queue timing changes which subset is submitted, not its planned owner.
+        for (Split split : splits) {
+            repeatedOwners.putAll(owners(second.computeAssignments(ImmutableSet.of(split), ImmutableList.of()).getAssignments()));
+        }
+        assertEquals(repeatedOwners, owners(firstAssignments));
+    }
+
+    @Test
+    public void testDeterministicOwnerIsNotChangedByQueuePressure()
+    {
+        NodeSelector candidate = boundedSelector(1);
+        Set<Split> splits = affinitySplits(1);
+        candidate.prepareForSplits(splits);
+        InternalNode owner = candidate.computeAssignments(splits, ImmutableList.of()).getAssignments().keySet().iterator().next();
+        TaskId taskId = new TaskId("busy", 1, 0, 1, 0);
+        MockRemoteTaskFactory.MockRemoteTask task = new MockRemoteTaskFactory(remoteTaskExecutor, remoteTaskScheduledExecutor)
+                .createTableScanTask(taskId, owner, ImmutableList.of(), nodeTaskMap.createTaskStatsTracker(owner, taskId));
+        task.setUnacknowledgedSplits(1);
+        assertTrue(candidate.computeAssignments(splits, ImmutableList.of(task)).getAssignments().isEmpty());
+        task.setUnacknowledgedSplits(0);
+        assertEquals(candidate.computeAssignments(splits, ImmutableList.of(task)).getAssignments().keySet(), ImmutableSet.of(owner));
+        task.abort();
+    }
+
+    @Test
+    public void testDeterministicPlacementRejectsUnsupportedAffinityAndDoublePreparation()
+    {
+        NodeSelector candidate = boundedSelector();
+        ConnectorSplit unsupported = new TestAffinitySplitRemote(1)
+        {
+            @Override
+            public Optional<String> getSplitPlacementKey()
+            {
+                return Optional.empty();
+            }
+        };
+        expectThrows(PrestoException.class,
+                () -> candidate.prepareForSplits(ImmutableSet.of(new Split(CONNECTOR_ID, TestingTransactionHandle.create(), unsupported))));
+        candidate.prepareForSplits(affinitySplits(1));
+        expectThrows(IllegalStateException.class, () -> candidate.prepareForSplits(affinitySplits(1)));
+    }
+
+    @Test
+    public void testConcurrentPlacementSnapshotsKeepSurvivors()
+            throws Exception
+    {
+        InternalNode survivor = worker("middle", 11);
+        Set<InternalNode> original = ImmutableSet.of(worker("first", 12), survivor);
+        Set<InternalNode> replaced = ImmutableSet.of(worker("last", 13), survivor);
+        AtomicInteger observations = new AtomicInteger();
+        BoundedWorkerSlots slots = new BoundedWorkerSlots(new InMemoryNodeManager()
+        {
+            @Override
+            public Set<InternalNode> getNodes(NodeState state)
+            {
+                assertEquals(state, NodeState.ACTIVE);
+                return observations.getAndIncrement() % 2 == 0 ? original : replaced;
+            }
+        }, false);
+        Map<String, Integer> initial = slots.snapshot();
+        Map<String, Integer> expectedBefore = ImmutableMap.of("first", 0, "middle", 1);
+        Map<String, Integer> expectedAfter = ImmutableMap.of("last", 0, "middle", 1);
+        List<Future<?>> checks = new ArrayList<>();
+        for (int thread = 0; thread < 8; thread++) {
+            checks.add(remoteTaskExecutor.submit(() -> {
+                for (int i = 0; i < 1024; i++) {
+                    Map<String, Integer> snapshot = slots.snapshot();
+                    assertTrue(snapshot.equals(expectedBefore) || snapshot.equals(expectedAfter));
+                }
+            }));
+        }
+        for (Future<?> check : checks) {
+            check.get(30, SECONDS);
+        }
+        assertEquals(slots.snapshot(), expectedAfter);
+        assertEquals(initial, expectedBefore);
+        expectThrows(UnsupportedOperationException.class, () -> initial.remove("first"));
+    }
+
+    @Test
+    public void testReplacementInheritsOnlyTheDepartedSlotBetweenScans()
+    {
+        for (boolean observeGap : new boolean[] {false, true}) {
+            Set<InternalNode> active = IntStream.range(0, 6).mapToObj(i -> worker("worker-" + i, 11 + i)).collect(toSet());
+            NodeScheduler scheduler = changingCluster(active);
+            Set<Split> splits = affinitySplits(60);
+            NodeSelector first = scheduler.createNodeSelector(boundedSession(false, true), CONNECTOR_ID);
+            first.prepareForSplits(splits);
+            Map<String, String> before = owners(first.computeAssignments(splits, ImmutableList.of()).getAssignments());
+            assertEquals(before.size(), 60);
+            assertEquals(Collections.frequency(before.values(), "worker-2"), 10);
+
+            active.removeIf(node -> node.getNodeIdentifier().equals("worker-2"));
+            if (observeGap) {
+                Map<String, String> gap = placements(scheduler, splits, true);
+                assertEquals(gap.size(), 60);
+                assertFalse(gap.containsValue("worker-2"));
+            }
+            // Change both the address and the lexicographic position.
+            active.add(worker("z-replacement", 50));
+            expectThrows(PrestoException.class, () -> first.computeAssignments(splits, ImmutableList.of()));
+            before.replaceAll((key, id) -> id.equals("worker-2") ? "z-replacement" : id);
+            assertEquals(placements(scheduler, splits, true), before);
+            // Stateless mode depends on current membership, not slot history.
+            assertEquals(placements(scheduler, splits, false), placements(changingCluster(active), splits, false));
+            assertEquals(placements(scheduler, splits, true), before);
+        }
+    }
+
+    @Test
+    public void testInFlightPlanRejectsReusedAddressOrMovedId()
+    {
+        Set<InternalNode> active = new HashSet<>();
+        active.add(worker("one", 11));
+        NodeScheduler scheduler = changingCluster(active);
+        Set<Split> splits = affinitySplits(1);
+        NodeSelector first = scheduler.createNodeSelector(boundedSession(false, false), CONNECTOR_ID);
+        first.prepareForSplits(splits);
+        active.add(worker("joining", 12));
+        assertEquals(owners(first.computeAssignments(splits, ImmutableList.of()).getAssignments()).values().iterator().next(), "one");
+        active.clear();
+        active.add(worker("replacement", 11));
+        expectThrows(PrestoException.class, () -> first.computeAssignments(splits, ImmutableList.of()));
+        active.clear();
+        active.add(worker("one", 14));
+        expectThrows(PrestoException.class, () -> first.computeAssignments(splits, ImmutableList.of()));
+    }
+
+    @Test
+    public void testBoundedPlacementUsesNodeIdsForStageCap()
+    {
+        Set<InternalNode> active = ImmutableSet.of(worker("a", 13), worker("b", 12), worker("c", 11));
+        NodeSelector selector = changingCluster(active).createNodeSelector(boundedSession(false, false), CONNECTOR_ID, 2);
+        Set<Split> splits = affinitySplits(12);
+        selector.prepareForSplits(splits);
+        Map<String, String> assigned = owners(selector.computeAssignments(splits, ImmutableList.of()).getAssignments());
+        assertEquals(new HashSet<>(assigned.values()), ImmutableSet.of("a", "b"));
+    }
+
+    @Test
+    public void testBoundAndCacheabilityAreIndependent()
+    {
+        Set<Split> unhinted = new HashSet<>();
+        Set<Split> hinted = new HashSet<>();
+        for (int i = 0; i < 12; i++) {
+            unhinted.add(keyedSplit(i, "file-" + i, NO_PREFERENCE, 11));
+            hinted.add(keyedSplit(i, "file-" + i, NodeSelectionStrategy.SOFT_AFFINITY, 11));
+        }
+        NodeSelector plain = boundedSelector();
+        plain.prepareForSplits(unhinted);
+        Multimap<InternalNode, Split> baseline = plain.computeAssignments(unhinted, ImmutableList.of()).getAssignments();
+        assertEquals(baseline.size(), 12);
+        assertTrue(baseline.values().stream().noneMatch(split -> split.getSplitContext().isCacheable()));
+        assertEquals(owners(baseline), placements(nodeScheduler, hinted, false));
+
+        for (boolean preferCache : new boolean[] {false, true}) {
+            NodeSelector selector = nodeScheduler.createNodeSelector(boundedSession(preferCache, false), CONNECTOR_ID);
+            selector.prepareForSplits(hinted);
+            Multimap<InternalNode, Split> assignments = selector.computeAssignments(hinted, ImmutableList.of()).getAssignments();
+            assertEquals(assignments.size(), 12);
+            assertEquals(assignments.values().stream().filter(split -> split.getSplitContext().isCacheable()).count(), 4L);
+            assignments.entries().forEach(entry -> assertEquals(entry.getValue().getSplitContext().isCacheable(),
+                    entry.getKey().getNodeIdentifier().equals("other1")));
+        }
+    }
+
+    @Test
+    public void testBoundedPlacementLeavesHardLocalityAndUnkeyedWorkAlone()
+    {
+        Set<Split> plain = ImmutableSet.of(new Split(CONNECTOR_ID, TestingTransactionHandle.create(), new TestSplitRemote()));
+        Set<Split> local = ImmutableSet.of(new Split(CONNECTOR_ID, TestingTransactionHandle.create(), new TestSplitLocal()));
+        NodeSelector selector = boundedSelector();
+        selector.prepareForSplits(ImmutableSet.<Split>builder().addAll(plain).addAll(local).build());
+        SplitPlacementResult hard = selector.computeAssignments(local, ImmutableList.of());
+        assertEquals(hard.getAssignments().keySet().iterator().next().getNodeIdentifier(), "other1");
+        assertTrue(hard.getAssignments().values().iterator().next().getSplitContext().isCacheable());
+        SplitPlacementResult remote = selector.computeAssignments(plain, ImmutableList.of());
+        assertFalse(remote.getAssignments().values().iterator().next().getSplitContext().isCacheable());
+    }
+
+    @Test
+    public void testCachePreferenceIsOptionalAndPerSplit()
+    {
+        Set<Split> probe = affinitySplits(1);
+        String plain = placements(nodeScheduler, probe, false).get("file-0");
+        int otherPort = plain.equals("other1") ? 12 : 11;
+        Split preferred = keyedSplit(1, "file-0", NodeSelectionStrategy.SOFT_AFFINITY, otherPort);
+        Set<Split> single = ImmutableSet.of(preferred);
+        assertEquals(placements(nodeScheduler, single, false).get("file-0"), plain);
+        NodeSelector selector = nodeScheduler.createNodeSelector(boundedSession(true, false), CONNECTOR_ID);
+        selector.prepareForSplits(single);
+        assertEquals(selector.computeAssignments(single, ImmutableList.of()).getAssignments().keySet().iterator().next().getHostAndPort().getPort(), otherPort);
+
+        // A single group cannot satisfy both. Neither preference dominates;
+        // its two splits must still have different cacheability flags.
+        int plainPort = 10 + Integer.parseInt(plain.substring("other".length()));
+        Split second = keyedSplit(2, "file-0", NodeSelectionStrategy.SOFT_AFFINITY, plainPort);
+        for (Set<Split> group : ImmutableList.of(ImmutableSet.of(preferred, second), ImmutableSet.of(second, preferred))) {
+            NodeSelector mixed = nodeScheduler.createNodeSelector(boundedSession(true, false), CONNECTOR_ID);
+            mixed.prepareForSplits(group);
+            Multimap<InternalNode, Split> assigned = mixed.computeAssignments(group, ImmutableList.of()).getAssignments();
+            assertEquals(assigned.size(), 2);
+            assertEquals(assigned.keySet().size(), 1);
+            assertEquals(assigned.keySet().iterator().next().getNodeIdentifier(), plain);
+            assertEquals(assigned.values().stream().filter(split -> split.getSplitContext().isCacheable()).count(), 1L);
+        }
+    }
+
+    private static Split keyedSplit(int id, String key, NodeSelectionStrategy strategy, int port)
+    {
+        return new Split(CONNECTOR_ID, TestingTransactionHandle.create(), new TestAffinitySplitRemote(id)
+        {
+            @Override
+            public Optional<String> getSplitPlacementKey()
+            {
+                return Optional.of(key);
+            }
+
+            @Override
+            public NodeSelectionStrategy getNodeSelectionStrategy()
+            {
+                return strategy;
+            }
+
+            @Override
+            public List<HostAddress> getPreferredNodes(NodeProvider provider)
+            {
+                assertTrue(strategy != NO_PREFERENCE);
+                return ImmutableList.of(HostAddress.fromParts("127.0.0.1", port));
+            }
+        });
+    }
+
+    private static InternalNode worker(String id, int port)
+    {
+        return new InternalNode(id, URI.create("http://127.0.0.1:" + port), NodeVersion.UNKNOWN, false);
+    }
+
+    private static Map<String, String> placements(NodeScheduler scheduler, Set<Split> splits, boolean reuse)
+    {
+        NodeSelector selector = scheduler.createNodeSelector(boundedSession(false, reuse), CONNECTOR_ID);
+        selector.prepareForSplits(splits);
+        return owners(selector.computeAssignments(splits, ImmutableList.of()).getAssignments());
+    }
+
+    private static Session boundedSession(boolean preferCache, boolean reuse)
+    {
+        return TestingSession.testSessionBuilder()
+                .setSystemProperty(EXPERIMENTAL_DETERMINISTIC_BOUNDED_SPLITS, "true")
+                .setSystemProperty(EXPERIMENTAL_BOUNDED_SPLIT_PREFER_CACHE, Boolean.toString(preferCache))
+                .setSystemProperty(EXPERIMENTAL_BOUNDED_SPLIT_REUSE_SLOTS, Boolean.toString(reuse))
+                .build();
+    }
+
+    private NodeScheduler changingCluster(Set<InternalNode> active)
+    {
+        InMemoryNodeManager manager = new InMemoryNodeManager()
+        {
+            @Override
+            public Set<InternalNode> getNodes(NodeState state)
+            {
+                return state == NodeState.ACTIVE ? ImmutableSet.copyOf(active) : ImmutableSet.of();
+            }
+
+            @Override
+            public Set<InternalNode> getActiveConnectorNodes(ConnectorId connectorId)
+            {
+                return ImmutableSet.copyOf(active);
+            }
+        };
+        LegacyNetworkTopology topology = new LegacyNetworkTopology();
+        return new NodeScheduler(new NetworkLocationCache(topology), topology, manager, new NodeSelectionStats(), nodeSchedulerConfig, nodeTaskMap,
+                Duration.valueOf("0s"), new ThrowingNodeTtlFetcherManager(), new NoOpQueryManager(), new SimpleTtlNodeSelectorConfig());
+    }
+
+    private NodeSelector boundedSelector()
+    {
+        return boundedSelector(1000);
+    }
+
+    private NodeSelector boundedSelector(int maxUnacknowledged)
+    {
+        Session bounded = TestingSession.testSessionBuilder()
+                .setSystemProperty(EXPERIMENTAL_DETERMINISTIC_BOUNDED_SPLITS, "true")
+                .setSystemProperty(MAX_UNACKNOWLEDGED_SPLITS_PER_TASK, Integer.toString(maxUnacknowledged))
+                .build();
+        return nodeScheduler.createNodeSelector(bounded, CONNECTOR_ID);
+    }
+
+    private static Set<Split> affinitySplits(int count)
+    {
+        return IntStream.range(0, count)
+                .mapToObj(i -> new Split(CONNECTOR_ID, TestingTransactionHandle.create(), new TestAffinitySplitRemote(i)))
+                .collect(toImmutableSet());
+    }
+
+    private static Map<String, String> owners(Multimap<InternalNode, Split> assignments)
+    {
+        Map<String, String> owners = new HashMap<>();
+        assignments.entries().forEach(entry -> owners.put(
+                entry.getValue().getConnectorSplit().getSplitPlacementKey().get(), entry.getKey().getNodeIdentifier()));
+        return owners;
     }
 
     @Test
@@ -1571,6 +1912,12 @@ public class TestNodeScheduler
         public Object getSplitIdentifier()
         {
             return scheduleIdentifierId;
+        }
+
+        @Override
+        public Optional<String> getSplitPlacementKey()
+        {
+            return Optional.of("file-" + scheduleIdentifierId);
         }
 
         @Override

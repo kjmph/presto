@@ -17,7 +17,9 @@ import com.facebook.airlift.log.Logger;
 import com.facebook.presto.execution.NodeTaskMap;
 import com.facebook.presto.execution.RemoteTask;
 import com.facebook.presto.execution.TaskStatus;
+import com.facebook.presto.execution.scheduler.BoundedWorkerSlots;
 import com.facebook.presto.execution.scheduler.BucketNodeMap;
+import com.facebook.presto.execution.scheduler.DeterministicBoundedAssignment;
 import com.facebook.presto.execution.scheduler.InternalNodeInfo;
 import com.facebook.presto.execution.scheduler.NodeAssignmentStats;
 import com.facebook.presto.execution.scheduler.NodeMap;
@@ -33,9 +35,11 @@ import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.util.concurrent.ListenableFuture;
 
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -56,9 +60,13 @@ import static com.facebook.presto.execution.scheduler.NodeScheduler.selectNodes;
 import static com.facebook.presto.execution.scheduler.NodeScheduler.toWhenHasSplitQueueSpaceFuture;
 import static com.facebook.presto.metadata.InternalNode.NodeStatus.DEAD;
 import static com.facebook.presto.spi.StandardErrorCode.NODE_SELECTION_NOT_SUPPORTED;
+import static com.facebook.presto.spi.StandardErrorCode.NOT_SUPPORTED;
 import static com.facebook.presto.spi.StandardErrorCode.NO_NODES_AVAILABLE;
 import static com.facebook.presto.spi.schedule.NodeSelectionStrategy.HARD_AFFINITY;
+import static com.facebook.presto.spi.schedule.NodeSelectionStrategy.NO_PREFERENCE;
+import static com.facebook.presto.spi.schedule.NodeSelectionStrategy.SOFT_AFFINITY;
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Sets.newHashSet;
 import static java.lang.String.format;
@@ -83,6 +91,10 @@ public class SimpleNodeSelector
     private final int maxUnacknowledgedSplitsPerTask;
     private final int maxTasksPerStage;
     private final int maxPreferredNodes;
+    private final boolean deterministicBoundedSplits;
+    private final boolean preferCache;
+    private final Optional<BoundedWorkerSlots> reusableSlots;
+    private Map<String, InternalNode> deterministicOwners;
 
     public SimpleNodeSelector(
             InternalNodeManager nodeManager,
@@ -97,7 +109,10 @@ public class SimpleNodeSelector
             long maxPendingSplitsWeightPerTask,
             int maxUnacknowledgedSplitsPerTask,
             int maxTasksPerStage,
-            int maxPreferredNodes)
+            int maxPreferredNodes,
+            boolean deterministicBoundedSplits,
+            boolean preferCache,
+            Optional<BoundedWorkerSlots> reusableSlots)
     {
         this.nodeManager = requireNonNull(nodeManager, "nodeManager is null");
         this.nodeSelectionStats = requireNonNull(nodeSelectionStats, "nodeSelectionStats is null");
@@ -113,6 +128,101 @@ public class SimpleNodeSelector
         checkArgument(maxUnacknowledgedSplitsPerTask > 0, "maxUnacknowledgedSplitsPerTask must be > 0, found: %s", maxUnacknowledgedSplitsPerTask);
         this.maxTasksPerStage = maxTasksPerStage;
         this.maxPreferredNodes = maxPreferredNodes;
+        this.deterministicBoundedSplits = deterministicBoundedSplits;
+        this.preferCache = preferCache;
+        this.reusableSlots = requireNonNull(reusableSlots, "reusableSlots is null");
+    }
+
+    @Override
+    public boolean requiresFullSplitSet()
+    {
+        return deterministicBoundedSplits;
+    }
+
+    @Override
+    public void prepareForSplits(Set<Split> splits)
+    {
+        checkState(deterministicBoundedSplits && deterministicOwners == null, "Placement must be prepared exactly once per source");
+        NodeMap snapshot = nodeMap.get().get();
+        Map<String, InternalNode> active = activeWorkers(snapshot);
+        if (active.isEmpty()) {
+            throw new PrestoException(NO_NODES_AVAILABLE, "No active workers for deterministic bounded placement");
+        }
+        Map<String, Integer> slots = reusableSlots.map(BoundedWorkerSlots::snapshot).orElse(ImmutableMap.of());
+        if (reusableSlots.isPresent() && !slots.keySet().containsAll(active.keySet())) {
+            throw new PrestoException(NO_NODES_AVAILABLE, "Membership changed during bounded placement; retry with a fresh worker snapshot");
+        }
+
+        // Tokens only rank placement. Bind once to the actual discovery owner.
+        Map<String, String> tokens = new HashMap<>();
+        Map<String, InternalNode> candidates = new HashMap<>();
+        Comparator<String> order = reusableSlots.isPresent() ? Comparator.comparingInt(slots::get) : Comparator.naturalOrder();
+        active.keySet().stream().sorted(order).limit(maxTasksPerStage).forEach(id -> {
+            String token = reusableSlots.isPresent() ? "slot:" + slots.get(id) : id;
+            tokens.put(id, token);
+            candidates.put(token, active.get(id));
+        });
+
+        Map<String, Long> weights = new HashMap<>();
+        Map<String, Set<String>> preferences = new HashMap<>();
+        NodeProvider provider = snapshot.getNodeProvider(maxPreferredNodes);
+        for (Split split : splits) {
+            if (!usesBoundedPlacement(split)) {
+                continue;
+            }
+            String key = placementKey(split);
+            long bytes = Math.max(1, split.getConnectorSplit().getSplitSizeInBytes().orElse(1));
+            weights.merge(key, bytes, Math::addExact);
+            if (preferCache && split.getNodeSelectionStrategy() == SOFT_AFFINITY) {
+                Set<String> preferred = new HashSet<>();
+                for (InternalNode node : selectExactNodes(snapshot, split.getPreferredNodes(provider), includeCoordinator)) {
+                    String token = tokens.get(node.getNodeIdentifier());
+                    if (token != null) {
+                        preferred.add(token);
+                    }
+                }
+                // Splits in the same group need one owner. Only favor common
+                // preferences, independent of which split arrived first.
+                preferences.merge(key, preferred, (left, right) -> {
+                    left.retainAll(right);
+                    return left;
+                });
+            }
+        }
+        Map<String, String> owners = DeterministicBoundedAssignment.assign(weights, candidates.keySet(), preferences);
+        ImmutableMap.Builder<String, InternalNode> bindings = ImmutableMap.builder();
+        owners.forEach((key, token) -> bindings.put(key, candidates.get(token)));
+        deterministicOwners = bindings.build();
+        log.info("Deterministic bounded placement: identity=%s preferCache=%s keys=%s workers=%s capacityBytes=%s fingerprint=%s",
+                reusableSlots.isPresent() ? "coordinator-slot" : "node-id", preferCache,
+                weights.size(), candidates.size(), DeterministicBoundedAssignment.capacity(weights.values(), candidates.size()),
+                DeterministicBoundedAssignment.fingerprint(owners));
+    }
+
+    private Map<String, InternalNode> activeWorkers(NodeMap snapshot)
+    {
+        ImmutableMap.Builder<String, InternalNode> active = ImmutableMap.builder();
+        for (InternalNode node : snapshot.getActiveNodes()) {
+            if (node.getNodeStatus() != DEAD && (includeCoordinator || !node.isCoordinator())) {
+                active.put(node.getNodeIdentifier(), node);
+            }
+        }
+        return active.build();
+    }
+
+    private static boolean usesBoundedPlacement(Split split)
+    {
+        // Preserve hard locality, synthetic empty splits and unkeyed no-preference work.
+        return split.getNodeSelectionStrategy() == SOFT_AFFINITY ||
+                (split.getNodeSelectionStrategy() == NO_PREFERENCE && split.getConnectorSplit().getSplitPlacementKey().isPresent());
+    }
+
+    private static String placementKey(Split split)
+    {
+        String key = split.getConnectorSplit().getSplitPlacementKey()
+                .orElseThrow(() -> new PrestoException(NOT_SUPPORTED,
+                        "SOFT_AFFINITY connector must provide a stable placement key for experimental_deterministic_bounded_splits"));
+        return split.getConnectorId() + ":" + key;
     }
 
     @Override
@@ -149,6 +259,7 @@ public class SimpleNodeSelector
     @Override
     public SplitPlacementResult computeAssignments(Set<Split> splits, List<RemoteTask> existingTasks)
     {
+        checkState(!deterministicBoundedSplits || deterministicOwners != null, "Prepare the complete split set before placement");
         ListMultimap<InternalNode, Split> assignment = ArrayListMultimap.create();
         NodeMap nodeMap = this.nodeMap.get().get();
         NodeAssignmentStats assignmentStats = new NodeAssignmentStats(nodeTaskMap, nodeMap, existingTasks);
@@ -165,7 +276,18 @@ public class SimpleNodeSelector
 
         NodeProvider nodeProvider = nodeMap.getNodeProvider(maxPreferredNodes);
         OptionalInt preferredNodeCount = OptionalInt.empty();
-        for (Split split : splits) {
+        // Queue admission may happen over many calls. It must not recompute the
+        // planned owner using current task load or only the remaining keys.
+        Iterable<Split> orderedSplits = splits;
+        Map<String, InternalNode> currentOwners = ImmutableMap.of();
+        if (deterministicBoundedSplits) {
+            currentOwners = activeWorkers(nodeMap);
+            orderedSplits = splits.stream()
+                    .sorted(Comparator.comparing(split -> usesBoundedPlacement(split) ? placementKey(split) : ""))
+                    .collect(toList());
+        }
+        for (Split split : orderedSplits) {
+            boolean pinned = deterministicBoundedSplits && usesBoundedPlacement(split);
             List<InternalNode> candidateNodes;
             switch (split.getNodeSelectionStrategy()) {
                 case HARD_AFFINITY:
@@ -173,15 +295,33 @@ public class SimpleNodeSelector
                     preferredNodeCount = OptionalInt.of(candidateNodes.size());
                     break;
                 case SOFT_AFFINITY:
+                case NO_PREFERENCE:
+                    if (pinned) {
+                        InternalNode owner = deterministicOwners.get(placementKey(split));
+                        checkState(owner != null, "Split was not present in the prepared placement");
+                        InternalNode worker = currentOwners.get(owner.getNodeIdentifier());
+                        if (worker == null || !worker.getInternalUri().equals(owner.getInternalUri())) {
+                            throw new PrestoException(NO_NODES_AVAILABLE,
+                                    "Deterministic placement owner changed or disappeared: " + owner.getNodeIdentifier() + "; retry the query to recompute placement");
+                        }
+                        candidateNodes = ImmutableList.of(worker);
+                        // A pinned destination is not automatically cacheable.
+                        boolean preferred = split.getNodeSelectionStrategy() == SOFT_AFFINITY &&
+                                selectExactNodes(nodeMap, split.getPreferredNodes(nodeProvider), includeCoordinator).contains(worker);
+                        preferredNodeCount = OptionalInt.of(preferred ? 1 : 0);
+                        break;
+                    }
+                    if (split.getNodeSelectionStrategy() == NO_PREFERENCE) {
+                        candidateNodes = randomNodeSelection.pickNodes(split);
+                        preferredNodeCount = OptionalInt.empty();
+                        break;
+                    }
                     candidateNodes = selectExactNodes(nodeMap, split.getPreferredNodes(nodeProvider), includeCoordinator);
                     preferredNodeCount = OptionalInt.of(candidateNodes.size());
                     candidateNodes = ImmutableList.<InternalNode>builder()
                             .addAll(candidateNodes)
                             .addAll(randomNodeSelection.pickNodes(split))
                             .build();
-                    break;
-                case NO_PREFERENCE:
-                    candidateNodes = randomNodeSelection.pickNodes(split);
                     break;
                 default:
                     throw new PrestoException(NODE_SELECTION_NOT_SUPPORTED, format("Unsupported node selection strategy %s", split.getNodeSelectionStrategy()));
@@ -218,7 +358,7 @@ public class SimpleNodeSelector
                 assignmentStats.addAssignedSplit(chosenNode, splitWeight);
             }
             else {
-                if (split.getNodeSelectionStrategy() != HARD_AFFINITY) {
+                if (split.getNodeSelectionStrategy() != HARD_AFFINITY && !pinned) {
                     splitWaitingForAnyNode = true;
                 }
                 // Exact node set won't matter, if a split is waiting for any node
@@ -241,6 +381,7 @@ public class SimpleNodeSelector
     @Override
     public SplitPlacementResult computeAssignments(Set<Split> splits, List<RemoteTask> existingTasks, BucketNodeMap bucketNodeMap)
     {
+        checkArgument(!deterministicBoundedSplits, "Deterministic bounded placement does not support bucketed execution");
         return selectDistributionNodes(nodeMap.get().get(), nodeTaskMap, maxSplitsWeightPerNode, maxPendingSplitsWeightPerTask, maxUnacknowledgedSplitsPerTask, splits, existingTasks, bucketNodeMap, nodeSelectionStats);
     }
 
